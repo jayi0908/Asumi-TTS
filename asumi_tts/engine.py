@@ -396,11 +396,21 @@ class AsumiTTSEngine:
         noise: float = 0.667,
         noise_w: float = 0.8,
         length: float = 1.0,
+        assist_text: str | None = None,
+        assist_text_weight: float = 0.7,
     ) -> tuple[int, np.ndarray]:
         """Synthesize `text` and return (sample_rate, float32 waveform)."""
         text = (text or "").strip()
         if not text:
             raise ValueError("text must not be empty")
+        assist = (assist_text or "").strip() or None
+        extra_kw: dict[str, object] = {}
+        if assist is not None:
+            extra_kw = {
+                "assist_text": assist,
+                "assist_text_weight": float(assist_text_weight),
+                "use_assist_text": True,
+            }
         with self._lock:
             sr, audio = self._tts.infer(
                 text,
@@ -412,6 +422,7 @@ class AsumiTTSEngine:
                 noise=noise,
                 noise_w=noise_w,
                 length=length,
+                **extra_kw,
             )
         wav = np.asarray(audio, dtype=np.float32) / self.max_wav_value
         # The peak can still land a hair above full scale; attenuate the whole

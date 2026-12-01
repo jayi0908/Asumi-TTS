@@ -50,6 +50,7 @@ DEFAULT_LENGTH = _env_float("ASUMI_LENGTH", 1.0)
 DEFAULT_SDP_RATIO = _env_float("ASUMI_SDP_RATIO", 0.2)
 DEFAULT_NOISE = _env_float("ASUMI_NOISE", 0.667)
 DEFAULT_NOISE_W = _env_float("ASUMI_NOISE_W", 0.8)
+DEFAULT_ASSIST_TEXT_WEIGHT = _env_float("ASUMI_ASSIST_TEXT_WEIGHT", 0.7)
 
 
 class TTSRequest(BaseModel):
@@ -60,6 +61,8 @@ class TTSRequest(BaseModel):
     sdp_ratio: float = DEFAULT_SDP_RATIO
     noise: float = DEFAULT_NOISE
     noise_w: float = DEFAULT_NOISE_W
+    assist_text: str | None = None
+    assist_text_weight: float = DEFAULT_ASSIST_TEXT_WEIGHT
 
 
 @asynccontextmanager
@@ -93,12 +96,19 @@ def _synth(req: TTSRequest) -> tuple[int, np.ndarray]:
         sdp_ratio=req.sdp_ratio,
         noise=req.noise,
         noise_w=req.noise_w,
+        assist_text=req.assist_text,
+        assist_text_weight=req.assist_text_weight,
     )
 
 
 @app.get("/health")
 def health() -> JSONResponse:
-    return JSONResponse({"status": "ok" if _engine else "loading", "device": DEVICE})
+    return JSONResponse({
+        "status": "ok" if _engine else "loading",
+        "device": DEVICE,
+        "onnx_bert": _engine.onnx_bert if _engine else None,
+        "assist_text": True,
+    })
 
 
 @app.post("/tts")
