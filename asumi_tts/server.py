@@ -47,15 +47,17 @@ def _env_float(name: str, default: float) -> float:
 # tunes expressiveness without touching the app.
 DEFAULT_INTONATION_SCALE = _env_float("ASUMI_INTONATION_SCALE", 1.0)
 DEFAULT_LENGTH = _env_float("ASUMI_LENGTH", 1.0)
-DEFAULT_SDP_RATIO = _env_float("ASUMI_SDP_RATIO", 0.2)
-DEFAULT_NOISE = _env_float("ASUMI_NOISE", 0.667)
-DEFAULT_NOISE_W = _env_float("ASUMI_NOISE_W", 0.8)
-DEFAULT_ASSIST_TEXT_WEIGHT = _env_float("ASUMI_ASSIST_TEXT_WEIGHT", 0.7)
+DEFAULT_SDP_RATIO = _env_float("ASUMI_SDP_RATIO", 0.20)
+DEFAULT_NOISE = _env_float("ASUMI_NOISE", 0.55)
+DEFAULT_NOISE_W = _env_float("ASUMI_NOISE_W", 0.72)
+DEFAULT_ASSIST_TEXT_WEIGHT = _env_float("ASUMI_ASSIST_TEXT_WEIGHT", 0.30)
+DEFAULT_STYLE_WEIGHT = _env_float("ASUMI_STYLE_WEIGHT", 1.0)
 
 
 class TTSRequest(BaseModel):
     text: str
     style: str | None = None
+    style_weight: float = DEFAULT_STYLE_WEIGHT
     intonation_scale: float = DEFAULT_INTONATION_SCALE
     length: float = DEFAULT_LENGTH
     sdp_ratio: float = DEFAULT_SDP_RATIO
@@ -91,6 +93,7 @@ def _synth(req: TTSRequest) -> tuple[int, np.ndarray]:
     return _engine.speak(
         req.text,
         style=req.style,
+        style_weight=req.style_weight,
         intonation_scale=req.intonation_scale,
         length=req.length,
         sdp_ratio=req.sdp_ratio,
@@ -107,6 +110,7 @@ def health() -> JSONResponse:
         "status": "ok" if _engine else "loading",
         "device": DEVICE,
         "onnx_bert": _engine.onnx_bert if _engine else None,
+        "styles": list(_engine.styles) if _engine else [],
         "assist_text": True,
     })
 

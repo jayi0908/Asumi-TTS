@@ -47,9 +47,14 @@
     "spk2id": {
       "asu": 0
     },
-    "num_styles": 1,
+    "num_styles": 6,
     "style2id": {
-      "Neutral": 0
+      "Neutral": 0,
+      "Happy": 1,
+      "Relieved": 2,
+      "Shy": 3,
+      "Pout": 4,
+      "Sad": 5
     }
   },
   "model": {

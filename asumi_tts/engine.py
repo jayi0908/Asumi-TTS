@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -164,9 +165,62 @@ def ensure_onnx_bert() -> None:
 
 
 def resolve_onnx_bert(value: str | None = None) -> str:
-    """Normalize the BERT precision switch to 'fp16' or 'fp32'."""
-    raw = value if value is not None else os.environ.get(ASUMI_ONNX_BERT, "fp16")
+    """Normalize the BERT precision switch to 'fp16' or 'fp32'.
+
+    When `ASUMI_ONNX_BERT` is unset, prefer 'fp32' automatically whenever the
+    full-precision JP ONNX BERT is already present on disk (avoiding fp16
+    activation drift in DeBERTa-v2-large on CPU).
+    """
+    if value is not None:
+        raw = value
+    elif ASUMI_ONNX_BERT in os.environ and os.environ[ASUMI_ONNX_BERT].strip():
+        raw = os.environ[ASUMI_ONNX_BERT]
+    else:
+        try:
+            _, fp32_dir = _onnx_bert_dirs()
+            if (fp32_dir / "model_fp16.onnx").is_file():
+                return "fp32"
+        except Exception:
+            pass
+        raw = "fp16"
     return "fp32" if str(raw).strip().lower() in ("fp32", "float32", "1", "true", "yes", "on") else "fp16"
+
+
+_BOUNDARY_BEFORE = r"(?:^|(?<=[\u3001\u3002\uff01\uff1f!?,.\u2026\u22ef\u3000 \n\t]))"
+_BOUNDARY_AFTER = r"(?=$|[\u3063\u30c3\u2026\u22ef.,\u3001\u3002\u30fc\uff5e\u301c!\uff01?\uff1f\u3000 \n\t])"
+
+
+def normalize_ja_for_sbv2(text: str, *, split_sentences: bool = True) -> str:
+    """Clean Japanese text before Style-Bert-VITS2 G2P to prevent OOD punctuation
+    trembling (double ellipsis -> 6 consecutive `.` tokens) and MeCab particle misreadings."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    s = raw.translate(str.maketrans("", "", "\u300c\u300d\u300e\u300f"))
+    s = s.replace("\u982d\u3092\u306a\u3067", "\u3042\u305f\u307e\u3092\u306a\u3067")
+    s = s.replace("\u982d\u3092\u64ab\u3067", "\u3042\u305f\u307e\u3092\u306a\u3067")
+    s = s.replace("\u3048\u3078\u3078", "\u30a8\u30d8\u30d8")
+    s = re.sub(_BOUNDARY_BEFORE + "\u306f\u3072" + _BOUNDARY_AFTER, "\u30cf\u30d2", s)
+    s = re.sub(_BOUNDARY_BEFORE + "\u3048\u3078" + _BOUNDARY_AFTER, "\u30a8\u30d8", s)
+
+    # Collapse ellipsis + small tsu -> clean glottal pause
+    s = re.sub(r"(?:[\u2026\u22ef]+|\.{2,})\u3063(?=[\u3001\u3002\uff01\uff1f!?,])", "\u3063", s)
+    s = re.sub(r"(?:[\u2026\u22ef]+|\.{2,})\u3063", "\u3063\u3001", s)
+    # Trailing ellipsis -> Japanese period; mid-sentence ellipsis -> Japanese comma
+    s = re.sub(r"(?:[\u2026\u22ef]+|\.{2,})\s*$", "\u3002", s)
+    s = re.sub(r"(?:[\u2026\u22ef]+|\.{2,})", "\u3001", s)
+    # Full-width space between clauses -> clean pause
+    s = re.sub(r"([\uff01\uff1f!?\u3002\u3001,])\u3000+", r"\1", s)
+    s = s.replace("\u3000", "\u3001")
+    s = re.sub(r"\u3001{2,}", "\u3001", s)
+    s = s.replace("\u3001\u3002", "\u3002").strip()
+
+    if split_sentences:
+        s = re.sub(r"([\u3002\uff01\uff1f!?]+)\s*(?=[^\s\u3002\uff01\uff1f!?])", r"\1\n", s)
+        lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+        s = "\n".join(lines)
+
+    return s or raw
 
 
 def _ensure_sbv2_path() -> None:
@@ -255,6 +309,33 @@ def convert_to_onnx(force: bool = False) -> Path:
 _SENTINEL = object()
 
 
+_STYLE_ALIASES: dict[str, str] = {
+    "neutral": "Neutral",
+    "default": "Neutral",
+    "serious": "Neutral",
+    "confident": "Neutral",
+    "happy": "Happy",
+    "glad": "Happy",
+    "grin": "Happy",
+    "excited": "Happy",
+    "relieved": "Relieved",
+    "sigh": "Relieved",
+    "shy": "Shy",
+    "embarrassed": "Shy",
+    "surprised": "Shy",
+    "agitated": "Shy",
+    "stunned": "Shy",
+    "pout": "Pout",
+    "reproach": "Pout",
+    "angry": "Pout",
+    "disgust": "Pout",
+    "helpless": "Pout",
+    "doubt": "Pout",
+    "sad": "Sad",
+    "cry": "Sad",
+}
+
+
 class AsumiTTSEngine:
     """Load once, synthesize many times.
 
@@ -284,7 +365,11 @@ class AsumiTTSEngine:
         # Our dictionary, not the framework's: the entries that make proper
         # nouns come out right (亜澄 -> アスミ, 錦亜澄 -> ニシキアスミ) are part of
         # this model, not of the framework.
-        update_dict(default_dict_path=DICT_PATH)
+        try:
+            update_dict(default_dict_path=DICT_PATH)
+        except PermissionError:
+            if not (SBV2_ROOT / "dict_data" / "user.dic").is_file():
+                raise
 
         device = device or default_device()
         self.device = device
@@ -386,24 +471,56 @@ class AsumiTTSEngine:
         print(f"[asumi_tts] warm-up finished in {elapsed:.1f}s")
         return elapsed
 
+    @property
+    def styles(self) -> tuple[str, ...]:
+        """Available style names loaded from `config.json` / `style_vectors.npy`."""
+        return tuple(self._tts.style2id.keys())
+
+    def resolve_style(self, style: str | None) -> str:
+        """Resolve a requested style or Asumi emotion name into a loaded style key.
+
+        Never raises `KeyError`: unknown styles fall back cleanly to `self.style`
+        (usually `"Neutral"`).
+        """
+        style2id = self._tts.style2id
+        if style:
+            raw = style.strip()
+            if raw in style2id:
+                return raw
+            lower_map = {k.lower(): k for k in style2id}
+            low = raw.lower()
+            if low in lower_map:
+                return lower_map[low]
+            aliased = _STYLE_ALIASES.get(low)
+            if aliased and aliased in style2id:
+                return aliased
+            if aliased and aliased.lower() in lower_map:
+                return lower_map[aliased.lower()]
+        if self.style in style2id:
+            return self.style
+        return next(iter(style2id.keys()), "Neutral")
+
     def speak(
         self,
         text: str,
         *,
         style: str | None = None,
+        style_weight: float = 1.0,
         intonation_scale: float = 1.0,
-        sdp_ratio: float = 0.2,
-        noise: float = 0.667,
-        noise_w: float = 0.8,
+        sdp_ratio: float = 0.20,
+        noise: float = 0.55,
+        noise_w: float = 0.72,
         length: float = 1.0,
         assist_text: str | None = None,
-        assist_text_weight: float = 0.7,
+        assist_text_weight: float = 0.30,
     ) -> tuple[int, np.ndarray]:
         """Synthesize `text` and return (sample_rate, float32 waveform)."""
-        text = (text or "").strip()
+        text = normalize_ja_for_sbv2(text, split_sentences=True)
         if not text:
             raise ValueError("text must not be empty")
-        assist = (assist_text or "").strip() or None
+        resolved_style = self.resolve_style(style)
+        clamped_style_weight = max(0.0, min(2.5, float(style_weight)))
+        assist = normalize_ja_for_sbv2(assist_text or "", split_sentences=False) or None
         extra_kw: dict[str, object] = {}
         if assist is not None:
             extra_kw = {
@@ -416,12 +533,15 @@ class AsumiTTSEngine:
                 text,
                 language=self._Languages.JP,
                 speaker_id=0,
-                style=style or self.style,
+                style=resolved_style,
+                style_weight=clamped_style_weight,
                 intonation_scale=intonation_scale,
                 sdp_ratio=sdp_ratio,
                 noise=noise,
                 noise_w=noise_w,
                 length=length,
+                line_split=True,
+                split_interval=0.32,
                 **extra_kw,
             )
         wav = np.asarray(audio, dtype=np.float32) / self.max_wav_value
